@@ -439,16 +439,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def _is_lan_origin(self):
         origin = self.headers.get("Origin", "")
-        if not origin:
+        # Only private/loopback IP origins, localhost, or this server's own Host.
+        # A "null" origin (sandboxed iframe, file://) and public IPs are refused.
+        if not origin or origin == "null":
             return False
-        if origin == "null":
-            return host_allowed(self.headers.get("Host"))
         try:
-            host = urlparse(origin).hostname or ""
+            parsed = urlparse(origin)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme not in ("http", "https") or not host:
+                return False
+            own = (self.headers.get("Host") or "").strip().lower()
+            if own and host_allowed(own) and parsed.netloc.lower() == own:
+                return True
             if host == "localhost":
                 return True
-            ipaddress.ip_address(host)
-            return True
+            ip = ipaddress.ip_address(host)
+            if ip.version == 6 and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            return ip.is_loopback or (ip.is_private and not ip.is_unspecified)
         except ValueError:
             return False
 
@@ -464,8 +472,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         if self._is_lan_origin():
-            origin = self.headers.get("Origin", "")
-            self.send_header("Access-Control-Allow-Origin", origin if origin and origin != "null" else "*")
+            self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin", ""))
+            self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Movies")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         if ctype.startswith("text/html"):

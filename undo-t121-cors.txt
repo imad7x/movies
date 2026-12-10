@@ -1,0 +1,28 @@
+t121 (2026-12-10) GO LIVE (owner): docker restart movies   (app is bind-mounted ro; restart is enough)
+Then check (expect 403 and no Access-Control-Allow-Origin for 8.8.8.8 and null; 204 + echoed origin for 192.168.1.10):
+  for o in http://8.8.8.8 null http://192.168.1.10; do echo "== $o"; curl -s -o /dev/null -D - -X OPTIONS -H 'Host: 192.168.0.10:8089' -H "Origin: $o" -H 'Access-Control-Request-Method: POST' http://127.0.0.1:8089/api/settings | grep -i -E '^HTTP|access-control-allow-origin'; done
+Also: the movies page opened on its LAN IP should still save verdicts/settings as before.
+
+t121 undo: in /docker/movies/app/server.py restore these two original pieces, then restart movies.
+
+1) Handler._is_lan_origin body (after `origin = self.headers.get("Origin", "")`):
+
+        if not origin:
+            return False
+        if origin == "null":
+            return host_allowed(self.headers.get("Host"))
+        try:
+            host = urlparse(origin).hostname or ""
+            if host == "localhost":
+                return True
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            return False
+
+2) In Handler.send, the CORS header lines were:
+
+            origin = self.headers.get("Origin", "")
+            self.send_header("Access-Control-Allow-Origin", origin if origin and origin != "null" else "*")
+
+   (replace the new ACAO line + `Vary: Origin` line with those two)

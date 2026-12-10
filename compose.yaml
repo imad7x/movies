@@ -19,6 +19,10 @@ services:
     container_name: movies
     restart: unless-stopped
     user: "1000:1000"
+    # Lab rule: every container is capped. Room for the recommender index and
+    # the weekly IMDb import (streamed, only 1,000+ vote titles kept).
+    cpus: 1.0
+    mem_limit: 512m
     ports:
       - "8089:8089"
     env_file: ./movies.env
