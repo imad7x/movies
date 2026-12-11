@@ -201,9 +201,10 @@ def _names(items, limit):
 
 def _service(name):
     """'Netflix basic with Ads' and 'Amazon Prime Video with Ads' are the same subscription."""
-    for suffix in (" with Ads", " Basic with Ads", " basic with Ads", " Standard with Ads"):
+    # Longest suffix first, so ' basic with Ads' wins over plain ' with Ads' (card t291).
+    for suffix in (" Standard with Ads", " Basic with Ads", " basic with Ads", " with Ads"):
         if name.endswith(suffix):
-            name = name[:-len(suffix)]
+            return name[:-len(suffix)].strip()
     return name.strip()
 
 

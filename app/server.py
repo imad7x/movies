@@ -355,7 +355,7 @@ def get_status():
 
 def post_mark(body):
     film_id, lst, verdict = str(body.get("id", "")), body.get("list"), body.get("verdict")
-    if not ID_RE.match(film_id) or lst not in LISTS | {"none"} or verdict not in (None, 2, 1, -1):
+    if not ID_RE.match(film_id) or not isinstance(lst, str) or lst not in LISTS | {"none"} or verdict not in (None, 2, 1, -1):
         return 400, {"error": "need id, list (watchlist, seen, hidden or none) and verdict (2, 1, -1 or null)"}
     if not catalog.db().execute("SELECT 1 FROM movies WHERE id = ?", (film_id,)).fetchone():
         return 404, {"error": "not in the catalogue"}
