@@ -136,29 +136,33 @@ class Snaps(unittest.TestCase):
         server.snaps.update(self._old)
 
     def test_put_then_get(self):
-        token = server.snap_put([1, 2, 3])
+        token = server.snap_put("picks", [1, 2, 3])
         self.assertRegex(token, r"^[0-9a-f]{16}$")
-        self.assertEqual(server.snap_get(token), [1, 2, 3])
+        self.assertEqual(server.snap_get("picks", token), [1, 2, 3])
 
     def test_unknown_and_empty_token(self):
-        self.assertIsNone(server.snap_get("deadbeefdeadbeef"))
-        self.assertIsNone(server.snap_get(""))
-        self.assertIsNone(server.snap_get(None))
+        self.assertIsNone(server.snap_get("picks", "deadbeefdeadbeef"))
+        self.assertIsNone(server.snap_get("picks", ""))
+        self.assertIsNone(server.snap_get("picks", None))
+
+    def test_token_of_another_list_is_not_used(self):
+        token = server.snap_put("picks", [("tt0000001", {})])
+        self.assertIsNone(server.snap_get("explore", token))
 
     def test_tokens_are_unique(self):
-        tokens = {server.snap_put([i]) for i in range(10)}
+        tokens = {server.snap_put("picks", [i]) for i in range(10)}
         self.assertEqual(len(tokens), 10)
 
     def test_overflow_drops_oldest(self):
         keep = server.SNAP_KEEP
-        tokens = [server.snap_put([i]) for i in range(keep + 3)]
+        tokens = [server.snap_put("picks", [i]) for i in range(keep + 3)]
         self.assertEqual(len(server.snaps), keep)
         for t in tokens[:3]:
             with self.subTest(dropped=t):
-                self.assertIsNone(server.snap_get(t))
+                self.assertIsNone(server.snap_get("picks", t))
         for i, t in enumerate(tokens[3:], start=3):
             with self.subTest(kept=t):
-                self.assertEqual(server.snap_get(t), [i])
+                self.assertEqual(server.snap_get("picks", t), [i])
 
 
 if __name__ == "__main__":

@@ -46,6 +46,7 @@ IMDB_FILES = ("title.ratings.tsv.gz", "title.basics.tsv.gz")
 IMDB_BASE = "https://datasets.imdbws.com/"
 IMDB_EVERY = 7 * 86400
 DETAILS_DAYS = 45
+SPREAD_DAYS = 30        # films filled on one day (the first fill: 21,850) come due over this many days, not at once
 NOT_FOUND_DAYS = 30
 LIBRARY_EVERY = 600
 RECS_DAYS = 14
@@ -260,9 +261,10 @@ def due(limit):
     return [r[0] for r in db().execute("""
         SELECT id FROM movies
         WHERE votes >= ? AND rating >= ?
-          AND (filled = 0 OR (filled > 0 AND filled < ?) OR (filled < 0 AND -filled < ?))
+          AND (filled = 0 OR (filled > 0 AND filled + (rowid % ?) * 86400 < ?) OR (filled < 0 AND -filled < ?))
         ORDER BY (filled = 0) DESC, votes DESC LIMIT ?""",
-        (ENRICH_MIN_VOTES, ENRICH_MIN_RATING, now - DETAILS_DAYS * 86400, now - NOT_FOUND_DAYS * 86400, limit))]
+        (ENRICH_MIN_VOTES, ENRICH_MIN_RATING, SPREAD_DAYS, now - DETAILS_DAYS * 86400, now - NOT_FOUND_DAYS * 86400,
+         limit))]
 
 
 def counts():
@@ -274,7 +276,8 @@ def counts():
 
 def _safe_fill(imdb):
     try:
-        return fill(imdb)
+        known = db().execute("SELECT tmdb FROM movies WHERE id=?", (imdb,)).fetchone()
+        return fill(imdb, known and known[0])       # a refill needs no second lookup of the TMDb id
     except urllib.error.HTTPError as err:
         if err.code == 404:
             with write_lock:
@@ -331,7 +334,8 @@ def jellyfin(path, **params):
 
 
 def sync_plays():
-    """Mark films JELLYFIN_USER played in Jellyfin as seen, unless already marked."""
+    """Mark films JELLYFIN_USER played in Jellyfin as seen, also those on the watchlist; other marks stay.
+    Returns (films played, marks changed)."""
     users = [u for u in jellyfin("/Users") if u.get("Name", "").lower() == JELLYFIN_USER.lower()]
     if not users:
         raise RuntimeError(f"no Jellyfin user {JELLYFIN_USER!r}")
@@ -342,24 +346,29 @@ def sync_plays():
     now = time.time()
     with write_lock:
         conn = db()
-        conn.executemany("INSERT OR IGNORE INTO marks(id, list, verdict, source, at) VALUES(?, 'seen', NULL, 'jellyfin', ?)",
-                         [(i, now) for i in ids])
+        before = conn.total_changes
+        conn.executemany("""INSERT INTO marks(id, list, verdict, source, at) VALUES(?, 'seen', NULL, 'jellyfin', ?)
+                            ON CONFLICT(id) DO UPDATE SET list='seen', source='jellyfin', at=excluded.at
+                            WHERE list='watchlist'""", [(i, now) for i in ids])
+        new = conn.total_changes - before
         conn.commit()
-    return len(ids)
+    return len(ids), new
 
 
-def library_loop(on_change):
+def library_loop(on_marks):
     while True:
         try:
+            # no on_change(): the picks index doesn't hold the library, cards read it fresh (a rebuild takes 2.5 s)
             state["library"] = {"at": time.time(), "ok": True, "films": sync_library()}
-            on_change()
         except Exception as err:
             log.warning("library sync failed: %s", err)
             state["library"] = {"at": time.time(), "ok": False, "error": str(err)[:200]}
         if JELLYFIN_API_KEY and JELLYFIN_USER:
             try:
-                state["jellyfin"] = {"at": time.time(), "ok": True, "played": sync_plays()}
-                on_change()
+                played, new = sync_plays()
+                state["jellyfin"] = {"at": time.time(), "ok": True, "played": played}
+                if new:
+                    on_marks()
             except Exception as err:
                 log.warning("jellyfin plays failed: %s", err)
                 state["jellyfin"] = {"at": time.time(), "ok": False, "error": str(err)[:200]}

@@ -27,6 +27,7 @@ Every request must be addressed to an IP, localhost, or a name in
 ALLOWED_HOSTS (closes DNS rebinding).
 """
 
+import hashlib
 import ipaddress
 import json
 import logging
@@ -80,7 +81,7 @@ SNAP_KEEP = 24          # lists remembered for "Show more"
 SNAP_MAX = 1500         # films kept per Explore list
 
 log = logging.getLogger("movies")
-mark_lock = threading.Lock()
+request_lock = threading.Lock()         # one Seerr request at a time, so a double tap can't ask twice
 snap_lock = threading.Lock()
 snaps = OrderedDict()
 
@@ -156,20 +157,22 @@ def arg(q, key, default=""):
     return (q.get(key, [default])[0] or default).strip()
 
 
-def snap_put(entries):
+def snap_put(kind, entries):
     """Keep a list's order so "Show more" pages through the same list even while the
-    catalogue fills in and films get marked (offsets into a live ranking repeat films)."""
+    catalogue fills in and films get marked (offsets into a live ranking repeat films).
+    `kind` is the list it belongs to: the picks keep a reason with each film, Explore only ids."""
     token = secrets.token_hex(8)
     with snap_lock:
-        snaps[token] = entries
+        snaps[token] = (kind, entries)
         while len(snaps) > SNAP_KEEP:
             snaps.popitem(last=False)
     return token
 
 
-def snap_get(token):
+def snap_get(kind, token):
     with snap_lock:
-        return snaps.get(token) if token else None
+        found = snaps.get(token) if token else None
+    return found[1] if found and found[0] == kind else None
 
 
 def rows_for(ids):
@@ -185,7 +188,7 @@ def get_picks(q):
     minimum, where, lang, genre = num(q, "min", 7.0), arg(q, "where", "any"), arg(q, "lang", "any"), arg(q, "genre")
     offset, limit = num(q, "offset", 0, int), min(num(q, "limit", 30, int), 60)
     token = arg(q, "snap")
-    snap = snap_get(token)
+    snap = snap_get("picks", token)
     if snap is None:
         ranked = recommend.picks()
         films = recommend.index()["films"]
@@ -201,7 +204,7 @@ def get_picks(q):
                    "match": round(min(1.0, taste) * 100)}
             if where_ok(card(r), where):
                 snap.append((c, why))
-        token = snap_put(snap)
+        token = snap_put("picks", snap)
     page = snap[offset:offset + limit]
     rows = rows_for([c for c, _ in page])
     items = [card(rows[c], why) for c, why in page if c in rows and not rows[c]["mark"]]
@@ -269,12 +272,12 @@ def get_explore(q):
         params += [f'%"{s}"%' for s in mine]
     offset, limit = num(q, "offset", 0, int), min(num(q, "limit", 30, int), 60)
     token = arg(q, "snap")
-    snap = snap_get(token)
+    snap = snap_get("explore", token)
     if snap is None:
         sql = (f"SELECT m.id FROM movies m LEFT JOIN library l ON l.tmdb = m.tmdb LEFT JOIN marks k ON k.id = m.id "
                f"WHERE {' AND '.join(conds)} ORDER BY {SORTS.get(sort, SORTS['imdb'])}, m.id LIMIT {SNAP_MAX}")
         snap = [r[0] for r in catalog.db().execute(sql, params)]
-        token = snap_put(snap)
+        token = snap_put("explore", snap)
     page = snap[offset:offset + limit]
     rows = rows_for(page)
     unseen = arg(q, "unseen", "1") == "1"
@@ -408,8 +411,13 @@ def post_request(body):
     row = catalog.db().execute("SELECT tmdb FROM movies WHERE id = ?", (film_id,)).fetchone() if ID_RE.match(film_id) else None
     if not row or not row["tmdb"]:
         return 404, {"error": "film not found on TMDb"}
+    with request_lock:
+        return ask_seerr(film_id, row["tmdb"])
+
+
+def ask_seerr(film_id, tmdb):
     try:
-        catalog.seerr("/request", method="POST", body={"mediaType": "movie", "mediaId": row["tmdb"]})
+        catalog.seerr("/request", method="POST", body={"mediaType": "movie", "mediaId": tmdb})
     except Exception as err:
         detail = getattr(err, "read", lambda: b"")()[:300].decode(errors="replace")
         log.warning("request %s: %s %s", film_id, err, detail)
@@ -433,45 +441,48 @@ def post_settings(body):
 class Handler(BaseHTTPRequestHandler):
     server_version = "movies"
     sys_version = ""
+    timeout = 30                        # seconds: a stalled client can't hold a thread
 
     def log_message(self, fmt, *args):
         pass
 
-    def _is_lan_origin(self):
+    def _own_origin(self):
+        """True for a page this server sent itself. Nothing else needs CORS: the LG TV app is a packaged app (no CORS
+        check on the TV) and pc7x calls from the server side, so other LAN pages get no access."""
         origin = self.headers.get("Origin", "")
-        # Only private/loopback IP origins, localhost, or this server's own Host.
-        # A "null" origin (sandboxed iframe, file://) and public IPs are refused.
-        if not origin or origin == "null":
+        own = (self.headers.get("Host") or "").strip().lower()
+        if not origin or not own or not host_allowed(own):
             return False
         try:
             parsed = urlparse(origin)
-            host = (parsed.hostname or "").lower()
-            if parsed.scheme not in ("http", "https") or not host:
-                return False
-            own = (self.headers.get("Host") or "").strip().lower()
-            if own and host_allowed(own) and parsed.netloc.lower() == own:
-                return True
-            if host == "localhost":
-                return True
-            ip = ipaddress.ip_address(host)
-            if ip.version == 6 and ip.ipv4_mapped:
-                ip = ip.ipv4_mapped
-            return ip.is_loopback or (ip.is_private and not ip.is_unspecified)
         except ValueError:
             return False
+        return parsed.scheme in ("http", "https") and parsed.netloc.lower() == own
 
     def send(self, code, body, ctype="application/json", cache="no-cache"):
         if isinstance(body, (dict, list)):
             body = json.dumps(body, ensure_ascii=False).encode()
         elif isinstance(body, str):
             body = body.encode()
+        etag = None
+        if code == 200 and cache == "no-cache" and self.command in ("GET", "HEAD"):
+            # "no-cache" means ask every time: an answer the browser already has goes back as a short 304
+            etag = f'"{hashlib.sha256(body).hexdigest()[:20]}"'
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", cache)
+                self.end_headers()
+                return
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        if etag:
+            self.send_header("ETag", etag)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        if self._is_lan_origin():
+        if self._own_origin():
             self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin", ""))
             self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Movies")
@@ -487,7 +498,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         if not host_allowed(self.headers.get("Host")):
             return self.send(421, {"error": "unknown host"})
-        if self._is_lan_origin():
+        if self._own_origin():
             self.send(204, b"", ctype="text/plain")
         else:
             self.send(403, {"error": "CORS not allowed"})
@@ -545,8 +556,9 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self.send(400, {"error": "bad body"})
         try:
-            with mark_lock:
-                code, out = routes[self.path](body)
+            # No lock around the whole call: marks are one SQLite transaction under catalog.write_lock, and a slow Seerr
+            # or TMDb answer must not hold up the other taps.
+            code, out = routes[self.path](body)
             return self.send(code, out)
         except Exception:
             log.exception("POST %s", self.path)
@@ -578,7 +590,7 @@ def main():
         log.info("serving on :%d (background jobs off)", PORT)
         return ThreadingHTTPServer(("", PORT), Handler).serve_forever()
     threading.Thread(target=catalog.imdb_loop, args=(on_change,), daemon=True).start()
-    threading.Thread(target=catalog.library_loop, args=(on_change,), daemon=True).start()
+    threading.Thread(target=catalog.library_loop, args=(lambda: recommend.changed("marks"),), daemon=True).start()
     if catalog.SEERR_API_KEY:
         threading.Thread(target=catalog.enrich_loop, args=(on_change,), daemon=True).start()
     threading.Thread(target=recommend.index, daemon=True).start()

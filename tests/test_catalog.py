@@ -9,7 +9,9 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 APP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app")
 sys.path.insert(0, os.path.abspath(APP))
@@ -30,6 +32,49 @@ class Names(unittest.TestCase):
     def test_limit_after_dedupe(self):
         self.assertEqual(catalog._names(["a", "a", "b", "c", "d"], 2), ["a", "b"])
         self.assertEqual(catalog._names([], 3), [])
+
+
+class Jobs(unittest.TestCase):
+    def setUp(self):
+        catalog.init()
+        db = catalog.db()
+        for t in ("movies", "marks"):
+            db.execute(f"DELETE FROM {t}")
+        db.commit()
+
+    def film(self, n, filled):
+        catalog.db().execute("INSERT INTO movies(rowid, id, title, votes, rating, tmdb, filled) VALUES(?,?,?,?,?,?,?)",
+                             (n, f"tt{n}", "Made up", 99999, 8.0, 1000 + n, filled))
+        catalog.db().commit()
+
+    def test_films_filled_together_come_due_spread_out(self):
+        day = 86400
+        at = time.time() - (catalog.DETAILS_DAYS + 9.5) * day
+        for n in range(1, 61):
+            self.film(n, at)
+        self.assertEqual(len(catalog.due(100)), 20)         # 10 (days 0-9) of 30 days into the spread: a third
+        self.film(61, 0)
+        self.assertEqual(catalog.due(1), ["tt61"], "a film never filled goes first")
+
+    def test_refill_uses_the_stored_tmdb_id(self):
+        self.film(5, 1)
+        with mock.patch.object(catalog, "fill", return_value=True) as fill:
+            catalog._safe_fill("tt5")
+        fill.assert_called_once_with("tt5", 1005)
+
+    def test_played_film_leaves_the_watchlist_other_marks_stay(self):
+        db = catalog.db()
+        db.executemany("INSERT INTO marks(id, list, verdict, source, at) VALUES(?,?,?,?,1)",
+                       [("tt1", "watchlist", None, "me"), ("tt2", "seen", "loved", "me"), ("tt3", "no", None, "me")])
+        db.commit()
+        played = {"Items": [{"ProviderIds": {"Imdb": f"tt{n}"}} for n in (1, 2, 3, 4)]}
+        answers = lambda path, **kw: [{"Name": catalog.JELLYFIN_USER or "x", "Id": "u"}] if path == "/Users" else played
+        with mock.patch.object(catalog, "jellyfin", side_effect=answers), \
+                mock.patch.object(catalog, "JELLYFIN_USER", catalog.JELLYFIN_USER or "x"):
+            self.assertEqual(catalog.sync_plays(), (4, 2))
+            self.assertEqual(catalog.sync_plays(), (4, 0), "nothing new the second time")
+        marks = {r[0]: (r[1], r[2]) for r in db.execute("SELECT id, list, verdict FROM marks")}
+        self.assertEqual(marks, {"tt1": ("seen", None), "tt2": ("seen", "loved"), "tt3": ("no", None), "tt4": ("seen", None)})
 
 
 class Service(unittest.TestCase):
