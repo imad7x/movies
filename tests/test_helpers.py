@@ -1,6 +1,6 @@
 """Unit tests for the small request helpers in app/server.py (card t330).
 
-Covers where_ok (per "where" mode), lang_ok (any/other/en/hi/indian), num (bad, nan and inf input),
+Covers where_ok (per "where" mode), lang_ok (any/other/en/ko, choices that are gone), num (bad, nan and inf input),
 arg (strip and defaults) and snap_put/snap_get (tokens, SNAP_KEEP overflow drops the oldest).
 Stdlib unittest only, no network, no server.
 Run: python3 -m unittest discover -s /docker/movies/tests
@@ -25,24 +25,13 @@ def c(lib=None, mine=()):
 
 
 class WhereOk(unittest.TestCase):
-    def test_library(self):
-        self.assertTrue(server.where_ok(c("library"), "library"))
-        self.assertFalse(server.where_ok(c("requested"), "library"))
-        self.assertFalse(server.where_ok(c(None, ["netflix"]), "library"))
-
     def test_services(self):
         self.assertTrue(server.where_ok(c(None, ["netflix"]), "services"))
         self.assertFalse(server.where_ok(c("library"), "services"))
         self.assertFalse(server.where_ok(c(None), "services"))
 
-    def test_now(self):
-        self.assertTrue(server.where_ok(c("library"), "now"))
-        self.assertTrue(server.where_ok(c(None, ["prime"]), "now"))
-        self.assertFalse(server.where_ok(c("requested"), "now"))
-        self.assertFalse(server.where_ok(c(None), "now"))
-
     def test_any_and_unknown_modes_pass_everything(self):
-        for where in ("any", "", "bogus"):
+        for where in ("any", "", "bogus", "library", "now"):
             with self.subTest(where=where):
                 self.assertTrue(server.where_ok(c(None), where))
                 self.assertTrue(server.where_ok(c("library", ["netflix"]), where))
@@ -67,15 +56,14 @@ class LangOk(unittest.TestCase):
         self.assertFalse(server.lang_ok("fr", "en"))
         self.assertFalse(server.lang_ok(None, "en"))
 
-    def test_indian_group(self):
-        for lang in server.LANGS["indian"]:
-            with self.subTest(lang=lang):
-                self.assertTrue(server.lang_ok(lang, "indian"))
-        self.assertFalse(server.lang_ok("en", "indian"))
-
-    def test_unlisted_code_matches_itself(self):
+    def test_korean(self):
         self.assertTrue(server.lang_ok("ko", "ko"))
         self.assertFalse(server.lang_ok("ja", "ko"))
+
+    def test_a_choice_that_is_gone_passes_everything(self):
+        for choice in ("hi", "indian", "bogus"):
+            with self.subTest(choice=choice):
+                self.assertTrue(server.lang_ok("en", choice))
 
 
 class Num(unittest.TestCase):

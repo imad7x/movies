@@ -25,6 +25,7 @@ import json
 import math
 import threading
 import time
+import unicodedata
 
 import catalog
 
@@ -35,6 +36,17 @@ COMMON = 0.2              # keywords on more than this share of films are skippe
 PRIOR_VOTES, PRIOR_RATING = 10000, 6.8
 MAX_LOVED_RECS = 12       # loved films whose TMDb lists are fetched
 INDIAN = {"hi", "ta", "te", "ml", "kn", "bn", "mr", "pa", "gu", "or", "as"}
+
+# What the owner wants to discover (22 Dec 2026): English films and only the legends of other languages, Korean ones a
+# little sooner; never an Indian film (an Indian language, or made in India without the US or Britain). A film whose
+# country TMDb does not know is left out too: some of those are Indian ones marked as English.
+LEGEND = {"ko": (7.5, 20000)}           # language: lowest IMDb rating and votes
+LEGEND_ELSE = (8.0, 50000)
+IS_INDIAN = (f"(COALESCE(m.lang, '') IN ({', '.join(repr(x) for x in sorted(INDIAN))}) OR (COALESCE(m.countries, '') LIKE '%\"IN\"%' "
+             "AND m.countries NOT LIKE '%\"US\"%' AND m.countries NOT LIKE '%\"GB\"%'))")
+SUITS = (f"(m.lang IS NOT NULL AND COALESCE(m.countries, '[]') != '[]' AND NOT {IS_INDIAN} AND (m.lang = 'en'"
+         + "".join(f" OR (m.lang = '{k}' AND m.rating >= {r} AND m.votes >= {v})" for k, (r, v) in LEGEND.items())
+         + f" OR (m.rating >= {LEGEND_ELSE[0]} AND m.votes >= {LEGEND_ELSE[1]})))")
 
 # TMDb keywords that say nothing about the film, near-duplicates folded into one,
 # and tone words (TMDb tags moods too), which count for half.
@@ -99,8 +111,9 @@ def quality(rating, votes):
 
 
 def _films():
-    rows = catalog.db().execute("""SELECT id, title, year, genres, rating, votes, tmdb, lang,
-        keywords, directors, writers, cast_ FROM movies WHERE filled > 0""").fetchall()
+    rows = catalog.db().execute(f"""SELECT id, title, year, genres, rating, votes, tmdb, lang,
+        keywords, directors, writers, cast_ FROM movies m
+        WHERE filled > 0 AND (NOT {IS_INDIAN} OR id IN (SELECT id FROM marks))""").fetchall()
     films = {}
     for r in rows:
         films[r["id"]] = {
@@ -112,6 +125,27 @@ def _films():
             "cast": json.loads(r["cast_"] or "[]")[:5],
         }
     return films
+
+
+_names = {"built": None, "list": []}
+
+
+def fold(text):
+    """Lower case without accents, so "almodovar" finds "Almodóvar"."""
+    return "".join(c for c in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(c))
+
+
+def find_people(text, limit=6):
+    """Directors, writers and lead actors with `text` at the start of a word of their name, most films first."""
+    text = " ".join(fold(text).split())
+    if len(text) < 3:
+        return []
+    ix = index()
+    if _names["built"] != ix["built"]:
+        _names.update(list=[(" " + fold(k[1:]), k[1:], len(v)) for k, v in ix["postings"].items() if k[0] == "@"],
+                      built=ix["built"])
+    found = [(n, name) for folded, name, n in _names["list"] if " " + text in folded]
+    return [{"name": name, "films": n} for n, name in sorted(found, key=lambda x: (-x[0], x[1]))[:limit]]
 
 
 def index():
@@ -241,15 +275,105 @@ def picks():
     return ranked
 
 
-def like(film_id, limit=12):
-    """Films most like one film, IMDb rating counted less than for the main picks."""
+def like(film_id, limit=12, only=None):
+    """Films most like one film, IMDb rating counted less than for the main picks; `only` = the ids that may show."""
     idx = index()
     seed = idx["films"].get(film_id)
     if not seed:
         return []
     hidden = {r[0] for r in catalog.db().execute("SELECT id FROM marks WHERE list='hidden'")}
-    scores = {c: similarity(idx, seed, idx["films"][c]) for c in candidates(idx, seed) if c not in hidden}
+    scores = {c: similarity(idx, seed, idx["films"][c]) for c in candidates(idx, seed)
+              if c not in hidden and (only is None or c in only)}
     top = max(scores.values(), default=0) or 1.0
     ranked = sorted(((0.75 * s / top + 0.25 * quality(idx["films"][c]["rating"], idx["films"][c]["votes"]), c)
                      for c, s in scores.items()), reverse=True)
     return [(c, shared(idx, seed, idx["films"][c])) for _, c in ranked[:limit]]
+
+
+# --- Why a film suits the owner, and the taste page (the phone app, 2026-12-22) -----------------
+
+FIT_SHOW = 5              # loved films shown as the reason
+TASTE_VOTES = 25000       # a director's films count from this many IMDb votes (shorts and TV films stay out)
+TASTE_LOVED = 3           # a director is on the taste page from this many loved films
+
+
+def seen_marks():
+    """{film id: verdict} of the seen films."""
+    return {r["id"]: r["verdict"] for r in catalog.db().execute("SELECT id, verdict FROM marks WHERE list='seen'")}
+
+
+def fit(film_id, marks=None):
+    """The loved films that speak for a film: the same director, else a shared lead actor, else the closest ones.
+    {"kind": "director"|"actor"|"like", "name", "loved", "seen", "films": [ids]}; None without loved films."""
+    films = index()["films"]
+    film = films.get(film_id)
+    marks = seen_marks() if marks is None else marks
+    loved = [films[i] for i, v in marks.items() if v == 2 and i in films and i != film_id]
+    if not film or not loved:
+        return None
+
+    def best(names, key):
+        found = [(sum(1 for f in loved if n in f[key]), n) for n in names]
+        return max(found, key=lambda x: x[0], default=(0, None))
+
+    directed, director = best(film["dir"], "dir")
+    acted, actor = best(film["cast"], "cast")
+    if directed >= 2 or (directed and acted < 3):
+        kind, name, key, n = "director", director, "dir", directed
+    elif acted >= 2:
+        kind, name, key, n = "actor", actor, "cast", acted
+    else:
+        idx = index()
+        near = sorted(loved, key=lambda f: -similarity(idx, f, film))[:FIT_SHOW]
+        return {"kind": "like", "name": near[0]["title"], "loved": len(near), "seen": len(near),
+                "films": [f["id"] for f in near]}
+    mine = sorted((f for f in loved if name in f[key]), key=lambda f: (-(f["rating"] or 0), f["id"]))
+    seen = sum(1 for i in marks if i in films and i != film_id and name in films[i][key])
+    return {"kind": kind, "name": name, "loved": n, "seen": seen, "films": [f["id"] for f in mine[:FIT_SHOW]]}
+
+
+def fit_tags(raw_keywords, genres, marks=None, limit=5):
+    """A film's own keywords (as Explore finds them) that the loved films share most, then its genres."""
+    idx = index()
+    marks = seen_marks() if marks is None else marks
+    count = {}
+    for i, v in marks.items():
+        if v == 2 and i in idx["films"]:
+            for k in idx["films"][i]["kw"]:
+                count[k] = count.get(k, 0) + 1
+    scored = {}
+    for raw in raw_keywords:
+        k = KW_SAME.get(raw.lower(), raw.lower())
+        if k in count and k not in TONES and k not in KW_DROP and k not in scored:
+            scored[k] = (count[k] * idx["idf"].get(k, 0.0), raw)
+    kws = [raw for _, raw in sorted(scored.values(), key=lambda x: (-x[0], x[1]))[:3]]
+    return ([{"kw": k} for k in kws] + [{"genre": g} for g in genres])[:limit]
+
+
+def scores():
+    """{film id: score} from the picks; a film that no loved film speaks for has only its IMDb quality."""
+    return {c: s for s, c, _, _, _ in picks()}
+
+
+def directors(marks=None):
+    """The directors with TASTE_LOVED or more loved films, most loved first: {"names", "loved", "films": [ids]}, a
+    hidden film left out. Two who always direct together (the Russos) are one row."""
+    films = index()["films"]
+    marks = seen_marks() if marks is None else marks
+    hidden = {r[0] for r in catalog.db().execute("SELECT id FROM marks WHERE list='hidden'")}
+    count = {}
+    for i, v in marks.items():
+        if v == 2 and i in films:
+            for n in films[i]["dir"]:
+                count[n] = count.get(n, 0) + 1
+    names = [n for n, c in count.items() if c >= TASTE_LOVED]
+    by = {n: [] for n in names}
+    for f in films.values():
+        for n in f["dir"]:
+            if n in by and f["id"] not in hidden and ((f["votes"] or 0) >= TASTE_VOTES or f["id"] in marks):
+                by[n].append(f["id"])
+    rows = {}
+    for n in names:
+        rows.setdefault(tuple(sorted(by[n])), []).append(n)
+    out = [{"names": sorted(ns), "loved": max(count[n] for n in ns), "films": list(ids)} for ids, ns in rows.items()]
+    return sorted(out, key=lambda r: (-r["loved"], r["names"]))

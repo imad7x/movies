@@ -53,9 +53,9 @@ FILMS = {
     "tt08": ("Want To See", 2010, "Drama", 7.8, 80000, "hi",
              ["monsoon", "wedding"], ["Dir H"], [], ["Actor 7"]),
     # I, J: fillers, each sharing a keyword with H
-    "tt09": ("Rain Song", 2011, "Drama,Romance", 7.2, 40000, "hi",
+    "tt09": ("Rain Song", 2011, "Drama,Romance", 7.2, 40000, "it",
              ["monsoon"], ["Dir I"], [], ["Actor 8"]),
-    "tt10": ("Big Day", 2012, "Comedy", 6.5, 20000, "ta",
+    "tt10": ("Big Day", 2012, "Comedy", 6.5, 20000, "es",
              ["wedding"], ["Dir J"], [], ["Actor 9"]),
     # K: unrelated to every seed, never a candidate
     "tt11": ("Lonely Film", 1950, "Western", 9.0, 900000, "it",
@@ -146,6 +146,12 @@ class RecommendTest(unittest.TestCase):
 
     # --- filtering ------------------------------------------------------------
 
+    def test_index_keeps_an_indian_film_only_when_marked(self):
+        self.assertIn("tt08", recommend.index()["films"])                 # on the watchlist: still says what the owner likes
+        self.load({k: v for k, v in MARKS.items() if k != "tt08"})
+        recommend.changed("catalog", urgent=True)
+        self.assertNotIn("tt08", recommend.index()["films"])
+
     def test_picks_exclude_every_marked_title(self):
         got = self.ranked()
         for fid in MARKS:                       # loved seed, seen, hidden, watchlist
@@ -220,6 +226,15 @@ class RecommendTest(unittest.TestCase):
         self.assertIs(recommend.picks(), first)
         recommend.changed("marks")
         self.assertIsNot(recommend.picks(), first)
+
+    def test_find_people_folds_accents_and_counts_films(self):
+        f = ("A", 2000, "Drama", 7.5, 9000, "es", [], ["Pedro Almodóvar"], [], ["Penélope Cruz"])
+        g = ("B", 2006, "Drama", 7.6, 9000, "es", [], ["Pedro Almodóvar"], [], ["Cruz Beltran"])
+        self.load({}, {"tt1": f, "tt2": g})
+        self.assertEqual(recommend.find_people("almodovar"), [{"name": "Pedro Almodóvar", "films": 2}])
+        self.assertEqual({p["name"] for p in recommend.find_people("cruz")}, {"Penélope Cruz", "Cruz Beltran"})
+        self.assertEqual(recommend.find_people("dovar"), [])     # only from the start of a word
+        self.assertEqual(recommend.find_people("al"), [])
 
 
 if __name__ == "__main__":

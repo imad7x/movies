@@ -57,18 +57,18 @@ function toast(text, undo) {
 
 // --- State ---------------------------------------------------------------------
 const LISTS = [
-  ["top", "IMDb Top"], ["gems", "Hidden gems"], ["new", "New & good"], ["indian", "Indian cinema"],
+  ["top", "IMDb Top"], ["gems", "Hidden gems"], ["new", "New & good"], ["world", "World legends"],
   ["true", "True stories"], ["mind", "Mind-benders"], ["spies", "Spies & codebreakers"],
   ["heist", "Heists & cons"], ["courtroom", "Courtroom"], ["space", "Space"], ["", "Everything"],
 ];
-const WHERE = [["any", "Anywhere"], ["now", "Watch now"], ["library", "In Jellyfin"], ["services", "My services"]];
-const LANGS = [["any", "Any language"], ["en", "English"], ["hi", "Hindi"], ["indian", "Indian languages"], ["other", "Not English"]];
+const WHERE = [["any", "Anywhere"], ["services", "My services"]];
+const LANGS = [["any", "Any language"], ["en", "English"], ["ko", "Korean"], ["other", "Not English"]];
 const S = {
   tab: "foryou",
   status: null,
   services: [],
   picks: Object.assign({ min: "7", where: "any", lang: "any", genre: "" }, store("picks") || {}),
-  explore: Object.assign({ list: "top", genre: "", era: "", min: "", lang: "any", where: "any", sort: "", short: false, all: false, kw: "" },
+  explore: Object.assign({ list: "top", genre: "", era: "", min: "", lang: "any", where: "any", sort: "", short: false, all: false, kw: "", who: "" },
     store("explore") || {}),
   watch: Object.assign({ where: "any", sort: "added" }, store("watch") || {}),
   dirty: new Set(),          // tabs to reload when shown again
@@ -76,7 +76,13 @@ const S = {
   pushed: 0,
   loved: 0,                  // how many films are marked loved ("Like X" is only worth saying with two or more)                 // history entries the open film added (closing goes back past all of them)
 };
-S.explore.kw = "";
+S.explore.kw = S.explore.who = "";
+// choices saved here that are gone: the lists only show films to get (22 Dec 2026)
+for (const f of [S.picks, S.explore, S.watch]) {
+  if (!WHERE.some(([k]) => k === f.where)) f.where = "any";
+  if (f.lang && !LANGS.some(([k]) => k === f.lang)) f.lang = "any";
+}
+if (!LISTS.some(([k]) => k === S.explore.list)) S.explore.list = "top";
 
 // --- Cards -----------------------------------------------------------------------
 function posterHTML(f, size = "w342") {
@@ -312,11 +318,11 @@ function renderLoved(loved) {
 // --- Explore ---------------------------------------------------------------------------------
 function exploreLists() {
   const root = $("#explore-lists");
-  root.innerHTML = LISTS.map(([k, t]) => `<button type="button" role="radio" class="chip${S.explore.list === k && !S.explore.kw ? " on" : ""}"
+  root.innerHTML = LISTS.map(([k, t]) => `<button type="button" role="radio" class="chip${S.explore.list === k && !S.explore.kw && !S.explore.who ? " on" : ""}"
     aria-checked="${S.explore.list === k}" data-list="${k}">${esc(t)}</button>`).join("");
   $$(".chip", root).forEach((c) => c.addEventListener("click", () => {
     S.explore.list = c.dataset.list;
-    S.explore.kw = "";
+    S.explore.kw = S.explore.who = "";
     store("explore", S.explore);
     exploreLists();
     exploreFilters();
@@ -328,7 +334,7 @@ function exploreFilters() {
   const root = $("#explore-filters");
   const eras = [["", "Any time"], ...((S.status && S.status.eras) || []).map((e) => [e, e === "older" ? "Before 1980" : e])];
   root.innerHTML = [
-    f.kw ? `<button class="chip on" type="button" data-kw>${esc(f.kw)} ${icon("x")}</button>` : "",
+    f.kw || f.who ? `<button class="chip on" type="button" data-kw>${esc(f.kw || f.who)} ${icon("x")}</button>` : "",
     selectHTML("genre", genreOptions("Any genre"), f.genre, "Genre"),
     selectHTML("era", eras, f.era, "When"),
     selectHTML("min", [["", "Any rating"], ["6", "IMDb 6+"], ["6.5", "IMDb 6.5+"], ["7", "IMDb 7+"], ["7.5", "IMDb 7.5+"], ["8", "IMDb 8+"], ["8.5", "IMDb 8.5+"]], f.min, "Minimum IMDb rating"),
@@ -339,8 +345,16 @@ function exploreFilters() {
     `<label class="toggle"><input type="checkbox" data-k="all"${f.all ? " checked" : ""}>Little-known too</label>`,
   ].join("");
   const kw = $("[data-kw]", root);
-  if (kw) kw.addEventListener("click", () => { f.kw = ""; exploreLists(); exploreFilters(); loadExplore(); });
+  if (kw) kw.addEventListener("click", () => { f.kw = f.who = ""; exploreLists(); exploreFilters(); loadExplore(); });
   bindFilters(root, f, "explore", () => { exploreFilters(); loadExplore(); });
+}
+// 2026-12-22: Explore narrowed to one tag or one person (from a film's page or the search results)
+function exploreOnly(kw, who) {
+  S.explore.kw = kw;
+  S.explore.who = who;
+  $("#search").value = "";
+  location.hash = "#/explore";
+  showTab("explore", true);      // also when the address was #/explore already (then no hashchange comes)
 }
 
 async function loadExplore(more = false) {
@@ -348,8 +362,8 @@ async function loadExplore(more = false) {
   if (!more) spinner(grid);
   const f = S.explore;
   const params = {
-    list: f.kw ? "" : f.list, genre: f.genre, era: f.era, min: f.min, lang: f.lang, where: f.where, sort: f.sort,
-    short: f.short ? "1" : "", all: f.all ? "1" : "", kw: f.kw,
+    list: f.kw || f.who ? "" : f.list, genre: f.genre, era: f.era, min: f.min, lang: f.lang, where: f.where, sort: f.sort,
+    short: f.short ? "1" : "", all: f.all ? "1" : "", kw: f.kw, who: f.who,
   };
   let data;
   try {
@@ -367,9 +381,9 @@ async function loadExplore(more = false) {
     top: "Most loved on IMDb, 25,000+ votes, rating weighted by votes",
     gems: "Rated 7.5+ on IMDb by fewer than 40,000 people",
     new: "Released in the last two years, IMDb 7+",
-    indian: "Indian-language films, IMDb 7+ with 5,000+ votes",
+    world: "Not in English: Korean films rated 7.5+, any other language 8+",
   };
-  $("#explore-note").textContent = f.kw ? `Films tagged "${f.kw}"` : notes[f.list] || "";
+  $("#explore-note").textContent = f.who ? `Films by or with ${f.who} you haven't seen` : f.kw ? `Films tagged "${f.kw}"` : notes[f.list] || "";
 }
 
 // --- Watchlist and seen ------------------------------------------------------------------------
@@ -383,8 +397,7 @@ async function loadWatchlist() {
   let data;
   try { data = await get("/api/marks?list=watchlist"); } catch (e) { empty(grid, "Couldn't load", e.message); return; }
   const where = S.watch.where;
-  let items = data.items.filter((f) => where === "any" || (where === "library" && f.lib === "library")
-    || (where === "services" && f.mine.length) || (where === "now" && (f.lib === "library" || f.mine.length)));
+  let items = data.items.filter((f) => where === "any" || f.mine.length);
   if (S.watch.sort === "rating") items.sort((a, b) => (b.rating || 0) - (a.rating || 0));
   if (S.watch.sort === "short") items.sort((a, b) => (a.runtime || 999) - (b.runtime || 999));
   grid.innerHTML = "";
@@ -458,15 +471,18 @@ function onSearch() {
     const view = $("#view-search");
     if (q.length < 2) { view.hidden = true; showTab(S.tab); return; }
     $$(".view").forEach((v) => { v.hidden = v !== view; });
-    view.innerHTML = '<div class="grid"></div>';
+    view.innerHTML = '<div class="kw who"></div><div class="grid"></div>';
     const grid = $(".grid", view);
     spinner(grid);
     try {
       const data = await get(`/api/search?q=${encodeURIComponent(q)}`);
       if ($("#search").value.trim() !== q) return;
       grid.innerHTML = "";
+      $(".who", view).innerHTML = data.people.map((p) =>
+        `<button type="button" data-who="${esc(p.name)}">${esc(p.name)} <span>${p.films}</span></button>`).join("");
+      $$("[data-who]", view).forEach((b) => b.addEventListener("click", () => exploreOnly("", b.dataset.who)));
       data.items.forEach((film) => grid.appendChild(cardEl(film, { mode: "search" })));
-      if (!data.items.length) empty(grid, "No film by that name", "Only films with 1,000+ IMDb votes are in the catalogue.");
+      if (!data.items.length && !data.people.length) empty(grid, "No film by that name", "Only films with 1,000+ IMDb votes are in the catalogue.");
     } catch (e) { empty(grid, "Search failed", e.message); }
   }, 220);
 }
@@ -506,7 +522,7 @@ function renderDetail(f) {
   const trailer = f.trailer ? `https://www.youtube.com/watch?v=${encodeURIComponent(f.trailer)}`
     : `https://www.youtube.com/results?search_query=${encodeURIComponent(`${f.title} ${f.year || ""} trailer`.replace(/\s+/g, " "))}`;
   const people = [["Director", f.directors], ["Writers", f.writers], ["Cast", f.cast]]
-    .filter(([, v]) => v && v.length).map(([k, v]) => `<dt>${k}</dt><dd>${v.map(esc).join(", ")}</dd>`).join("");
+    .filter(([, v]) => v && v.length).map(([k, v]) => `<dt>${k}</dt><dd>${v.map((n) => `<button type="button" data-who="${esc(n)}">${esc(n)}</button>`).join(", ")}</dd>`).join("");
   body.innerHTML = `
     <div class="hero">${f.backdrop ? `<img class="bd" src="${IMG}w1280${esc(f.backdrop)}" alt="">` : ""}
       <button class="icon-btn" type="button" data-close aria-label="Close">${icon("x")}</button></div>
@@ -542,11 +558,9 @@ function renderDetail(f) {
   const strip = $("#d-like", body);
   if (strip) f.like.forEach((x) => strip.appendChild(cardEl(x, { actions: false, why: false })));
   $$("[data-close]", body).forEach((b) => b.addEventListener("click", closeDetail));
-  $$("[data-kw]", body).forEach((b) => b.addEventListener("click", () => {
-    S.explore.kw = b.dataset.kw;
+  $$("[data-kw], [data-who]", body).forEach((b) => b.addEventListener("click", () => {
     closeDetail(false);
-    location.hash = "#/explore";
-    exploreLists(); exploreFilters(); loadExplore();
+    exploreOnly(b.dataset.kw || "", b.dataset.who || "");
   }));
   const getBtn = $("[data-get]", body);
   if (getBtn) {

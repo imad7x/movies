@@ -13,11 +13,18 @@ even while the catalogue fills in or films get marked.
   GET  /api/search?q=         films by title ("dune 2021" narrows to a year)
   GET  /api/movie/<imdb id>   one film in full, with "more like this"
   GET  /api/marks?list=       the watchlist, seen or hidden films
+  GET  /api/shelf             the phone app's Discover and List: films to get, best fit first, each with the loved films
+                              that speak for it; what is on its way; the rest of the watchlist
+  GET  /api/taste             the phone app's Taste: the directors of the loved films, with what is left of each
   GET  /api/settings          the streaming services offered in the catalogue and the ones picked
   POST /api/mark              {"id", "list": watchlist|seen|hidden|none, "verdict": 2|1|-1|null}
   POST /api/match             {"text"} one title per line -> the best catalogue match for each
   POST /api/request           {"id"} request the film in Seerr (Radarr downloads it)
   POST /api/settings          {"services": [...]}
+
+Every list is for finding films to get (owner, 22 Dec 2026): never one that is already in Jellyfin (those are watched
+on the TV), never an Indian one, and only the legends of languages other than English (recommend.SUITS). Only a search
+by title still finds a film at home, marked as such, so it isn't asked for twice.
 
 A seen verdict is 2 loved it, 1 fine, -1 not for me. Loved films steer the picks most.
 
@@ -72,7 +79,7 @@ GENRES = ["Action", "Adventure", "Animation", "Biography", "Comedy", "Crime", "D
           "Sport", "Thriller", "War", "Western"]
 ERAS = {"2020s": (2020, 2100), "2010s": (2010, 2019), "2000s": (2000, 2009), "1990s": (1990, 1999),
         "1980s": (1980, 1989), "older": (0, 1979)}
-LANGS = {"en": ["en"], "hi": ["hi"], "indian": sorted(recommend.INDIAN)}
+LANGS = {"en": ["en"], "ko": ["ko"]}      # and "other": not English
 BAYES = f"((m.votes * m.rating + {recommend.PRIOR_VOTES} * {recommend.PRIOR_RATING}) / (m.votes + {recommend.PRIOR_VOTES}))"
 SORTS = {"imdb": f"{BAYES} DESC", "rating": "m.rating DESC, m.votes DESC", "votes": "m.votes DESC",
          "new": "m.year DESC, m.rating DESC"}
@@ -110,7 +117,8 @@ def services():
     return _services
 
 
-SELECT = """SELECT m.*, l.status AS lib_status, l.url AS lib_url, k.list AS mark, k.verdict AS verdict
+TO_GET = f"({recommend.SUITS} AND (l.status IS NULL OR l.status NOT IN {LIBRARY}))"     # may show in a list
+SELECT = f"""SELECT m.*, l.status AS lib_status, l.url AS lib_url, k.list AS mark, k.verdict AS verdict, {TO_GET} AS to_get
             FROM movies m LEFT JOIN library l ON l.tmdb = m.tmdb LEFT JOIN marks k ON k.id = m.id"""
 
 
@@ -129,21 +137,13 @@ def card(r, why=None):
 
 
 def where_ok(c, where):
-    if where == "library":
-        return c["lib"] == "library"
-    if where == "services":
-        return bool(c["mine"])
-    if where == "now":
-        return c["lib"] == "library" or bool(c["mine"])
-    return True
+    return bool(c["mine"]) if where == "services" else True
 
 
 def lang_ok(lang, choice):
-    if choice in ("", "any"):
-        return True
     if choice == "other":
         return bool(lang) and lang != "en"
-    return lang in LANGS.get(choice, [choice])
+    return choice not in LANGS or lang in LANGS[choice]
 
 
 def num(q, key, default, cast=float):
@@ -196,7 +196,7 @@ def get_picks(q):
         snap = []
         for score, c, taste, seed, shared in ranked:
             r = rows.get(c)
-            if not r or r["mark"] or (r["rating"] or 0) < minimum or not lang_ok(r["lang"], lang):
+            if not r or not r["to_get"] or r["mark"] or (r["rating"] or 0) < minimum or not lang_ok(r["lang"], lang):
                 continue
             if genre and genre not in (r["genres"] or "").split(","):
                 continue
@@ -215,24 +215,26 @@ def get_picks(q):
 
 
 def get_explore(q):
-    conds, params = ["1=1"], []
+    unseen = arg(q, "unseen", "1") == "1"          # 0 = the page to mark films seen: there the ones at home count too
+    conds, params = [TO_GET if unseen else recommend.SUITS], []
     preset = arg(q, "list")
     minimum = num(q, "min", 0.0)
-    votes = 1000 if arg(q, "all") == "1" else 3000
+    who = arg(q, "who")
+    votes = 1000 if arg(q, "all") == "1" or who else 3000
     sort = arg(q, "sort") or "imdb"
     if preset == "top":
         votes = max(votes, 25000)
     elif preset == "gems":
-        conds.append("m.votes <= 40000")
+        conds += ["m.votes <= 40000", OLD_ENOUGH]
         minimum, sort = max(minimum, 7.5), arg(q, "sort") or "rating"
     elif preset == "new":
         conds.append("m.year >= ?")
         params.append(date.today().year - 2)
         minimum, sort = max(minimum, 7.0), arg(q, "sort") or "rating"
-    elif preset == "indian":
-        conds.append(f"m.lang IN ({','.join('?' * len(recommend.INDIAN))})")
-        params += sorted(recommend.INDIAN)
-        votes, minimum = max(votes, 5000), max(minimum, 7.0)
+    elif preset == "world":
+        conds.append("m.lang != 'en'")
+    elif preset == "indian":            # the TV app's old row
+        conds.append("0")
     elif preset == "true":
         conds.append("m.genres LIKE '%Biography%'")
     elif preset in KEYWORD_LISTS:
@@ -252,6 +254,9 @@ def get_explore(q):
     if kw:
         conds.append("lower(m.keywords) LIKE ?")
         params.append(f'%"{kw}"%')
+    if who:   # a director, writer or actor; the lists are stored as JSON, so look for the name as JSON writes it
+        conds.append("(instr(m.directors, ?) OR instr(m.writers, ?) OR instr(m.cast_, ?))")
+        params += [json.dumps(who)] * 3
     lang = arg(q, "lang", "any")
     if lang == "other":
         conds.append("m.lang IS NOT NULL AND m.lang != 'en'")
@@ -260,15 +265,11 @@ def get_explore(q):
         params += LANGS[lang]
     if arg(q, "short") == "1":
         conds.append("m.runtime <= 120")
-    if arg(q, "unseen", "1") == "1":
+    if unseen:
         conds.append("(k.list IS NULL OR k.list = 'watchlist')")
-    where = arg(q, "where", "any")
-    if where == "library":
-        conds.append(f"l.status IN {LIBRARY}")
-    elif where in ("services", "now"):
+    if arg(q, "where", "any") == "services":
         mine = services()
-        svc = " OR ".join(["m.stream LIKE ?"] * len(mine)) or "0"
-        conds.append(f"(({svc}) OR l.status IN {LIBRARY})" if where == "now" else f"({svc})")
+        conds.append("(" + (" OR ".join(["m.stream LIKE ?"] * len(mine)) or "0") + ")")
         params += [f'%"{s}"%' for s in mine]
     offset, limit = num(q, "offset", 0, int), min(num(q, "limit", 30, int), 60)
     token = arg(q, "snap")
@@ -280,7 +281,6 @@ def get_explore(q):
         token = snap_put("explore", snap)
     page = snap[offset:offset + limit]
     rows = rows_for(page)
-    unseen = arg(q, "unseen", "1") == "1"
     items = [card(rows[i]) for i in page if i in rows and not (unseen and rows[i]["mark"] in ("seen", "hidden"))]
     return {"items": items, "next": offset + len(page), "more": offset + len(page) < len(snap),
             "snap": token, "total": len(snap)}
@@ -292,8 +292,8 @@ def get_search(q):
     year = int(m.group(1)) if m else None
     title = text[:m.start()].strip() if m and text[:m.start()].strip() else text
     if len(title) < 2:
-        return {"items": []}
-    conds = ["(lower(m.title) LIKE ? OR lower(m.original) LIKE ?)"]
+        return {"items": [], "people": []}
+    conds = ["(lower(m.title) LIKE ? OR lower(m.original) LIKE ?)", f"NOT {recommend.IS_INDIAN}"]
     params = [f"%{title}%", f"%{title}%"]
     if year:
         conds.append("m.year = ?")
@@ -301,7 +301,7 @@ def get_search(q):
     rows = catalog.db().execute(
         f"{SELECT} WHERE {' AND '.join(conds)} ORDER BY (lower(m.title) = ?) DESC, "
         "(lower(m.title) LIKE ?) DESC, m.votes DESC LIMIT 20", params + [title, f"{title}%"]).fetchall()
-    return {"items": [card(r) for r in rows]}
+    return {"items": [card(r) for r in rows], "people": recommend.find_people(text)}
 
 
 def get_movie(film_id):
@@ -322,7 +322,11 @@ def get_movie(film_id):
                cast=json.loads(row["cast_"] or "[]"), rent=json.loads(row["rent"] or "[]"),
                watch_link=row["watch_link"], trailer=row["trailer"], tmdb=row["tmdb"],
                lib_status=row["lib_status"])
-    like = recommend.like(film_id)
+    if row["mark"] != "seen":
+        marks = recommend.seen_marks()
+        out["fit"] = with_fits({film_id: recommend.fit(film_id, marks)})[film_id]
+        out["fit_tags"] = recommend.fit_tags(out["keywords"], out["genres"], marks)
+    like = recommend.like(film_id, only=to_get_ids())
     if like:
         ids = [c for c, _ in like]
         rows = {r["id"]: r for r in catalog.db().execute(f"{SELECT} WHERE m.id IN ({','.join('?' * len(ids))})", ids)}
@@ -334,9 +338,83 @@ def get_marks(q):
     lst = arg(q, "list", "watchlist")
     if lst not in LISTS:
         return {"items": []}
-    rows = catalog.db().execute(f"{SELECT} WHERE k.list = ? ORDER BY "
+    home = f" AND (l.status IS NULL OR l.status NOT IN {LIBRARY})" if lst == "watchlist" else ""
+    rows = catalog.db().execute(f"{SELECT} WHERE k.list = ?{home} ORDER BY "
                                 "CASE WHEN k.list='seen' THEN -COALESCE(k.verdict, 0) END, k.at DESC", (lst,))
     return {"items": [card(r) for r in rows]}
+
+
+def to_get_ids():
+    """The unseen films a list may show."""
+    return {r[0] for r in catalog.db().execute(
+        "SELECT m.id FROM movies m LEFT JOIN library l ON l.tmdb = m.tmdb LEFT JOIN marks k ON k.id = m.id "
+        f"WHERE m.filled > 0 AND {TO_GET} AND (k.list IS NULL OR k.list = 'watchlist')")}
+
+
+def mini(r):
+    return {"id": r["id"], "title": r["title"], "year": r["year"], "poster": r["poster"]}
+
+
+def with_fits(fits):
+    """{id: fit} with each fit's loved films as small cards instead of ids."""
+    rows = rows_for(sorted({i for f in fits.values() if f for i in f["films"]}))
+    return {c: {**f, "films": [mini(rows[i]) for i in f["films"] if i in rows]} if f else None for c, f in fits.items()}
+
+
+# Discover's three decks, best fit first: any film, gems few people know (not this year's: those are only new), legends
+# that aren't in English.
+OLD_ENOUGH = "m.year < CAST(strftime('%Y', 'now') AS INTEGER)"
+DECKS = {"you": "1", "gems": f"(m.rating >= 7.5 AND m.votes BETWEEN 3000 AND 60000 AND {OLD_ENOUGH})", "world": "m.lang != 'en'"}
+DECK_FILMS, DECK_MIN = 40, 7.0
+_fits = {"key": None, "fits": {}}
+
+
+def fits_for(ids):
+    """The fit of each film, worked out once until a mark or the catalogue changes."""
+    key = (recommend.index()["built"], recommend.version["marks"])
+    if _fits["key"] != key:
+        _fits.update(key=key, fits={})
+    known, marks = _fits["fits"], recommend.seen_marks()
+    for i in ids:
+        if i not in known:
+            known[i] = recommend.fit(i, marks)
+    return with_fits({i: known[i] for i in ids})
+
+
+def get_shelf():
+    unseen = "(k.list IS NULL OR k.list = 'watchlist')"
+    coming = catalog.db().execute(f"{SELECT} WHERE l.status IN {REQUESTED} AND {unseen} AND NOT {recommend.IS_INDIAN} ORDER BY m.year DESC, m.title").fetchall()
+    wanted = catalog.db().execute(f"{SELECT} WHERE k.list = 'watchlist' AND (l.status IS NULL OR l.status NOT IN "
+                                  f"{LIBRARY + REQUESTED}) ORDER BY k.at DESC").fetchall()
+    scores = recommend.scores()
+    found, decks = {}, {}
+    for name, cond in DECKS.items():
+        ranked = sorted(((scores.get(r["id"], 0.4 * recommend.quality(r["rating"], r["votes"])), r["id"]) for r in catalog.db().execute(
+            "SELECT m.id, m.rating, m.votes FROM movies m LEFT JOIN library l ON l.tmdb = m.tmdb LEFT JOIN marks k ON k.id = m.id "
+            f"WHERE m.filled > 0 AND m.rating >= {DECK_MIN} AND m.votes >= 3000 AND m.runtime >= 60 AND m.poster IS NOT NULL AND k.list IS NULL "
+            f"AND {TO_GET} AND (l.status IS NULL OR l.status NOT IN {REQUESTED}) AND {cond}")), key=lambda x: (-x[0], x[1]))
+        for score, i in ranked[:DECK_FILMS]:
+            found[i] = score
+            decks.setdefault(i, []).append(name)
+    rows, fits = rows_for(list(found)), fits_for(found)
+    films = [{**card(rows[i]), "backdrop": rows[i]["backdrop"], "score": round(score, 4), "fit": fits.get(i), "decks": decks[i]}
+             for i, score in found.items() if i in rows]
+    films.sort(key=lambda f: (-f["score"], f["id"]))
+    return {"films": films, "coming": [card(r) for r in coming], "wanted": [card(r) for r in wanted]}
+
+
+def get_taste():
+    """What is left to get of each director the owner loves, best rated first, then the seen ones."""
+    directed = recommend.directors()
+    films = rows_for(sorted({i for d in directed for i in d["films"]}))
+    people = []
+    for d in directed:
+        cards = [card(films[i]) for i in d["films"] if i in films and (films[i]["to_get"] or films[i]["mark"] == "seen")]
+        left = [c for c in cards if c["mark"] != "seen"]
+        left.sort(key=lambda c: (-(c["rating"] or 0), c["id"]))
+        seen = sorted((c for c in cards if c["mark"] == "seen"), key=lambda c: (-(c["year"] or 0), c["id"]))
+        people.append({"names": d["names"], "films": left + seen})
+    return {"directors": people}
 
 
 def get_settings():
@@ -521,7 +599,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(200, f.read(), STATIC[name])
             if path == "/api/ping":
                 return self.send(200, {"ok": True})
-            routes = {"/api/status": get_status, "/api/settings": get_settings}
+            routes = {"/api/status": get_status, "/api/settings": get_settings, "/api/shelf": get_shelf,
+                      "/api/taste": get_taste}
             if path in routes:
                 return self.send(200, routes[path]())
             routes = {"/api/picks": get_picks, "/api/explore": get_explore, "/api/search": get_search,
