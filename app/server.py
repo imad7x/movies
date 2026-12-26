@@ -84,6 +84,8 @@ BAYES = f"((m.votes * m.rating + {recommend.PRIOR_VOTES} * {recommend.PRIOR_RATI
 SORTS = {"imdb": f"{BAYES} DESC", "rating": "m.rating DESC, m.votes DESC", "votes": "m.votes DESC",
          "new": "m.year DESC, m.rating DESC"}
 
+PAGE_MAX = 60           # films in one answer
+RECS_EVERY = 1800       # seconds between looks for missing or outdated TMDb lists
 SNAP_KEEP = 24          # lists remembered for "Show more"
 SNAP_MAX = 1500         # films kept per Explore list
 
@@ -153,6 +155,11 @@ def num(q, key, default, cast=float):
         return default
 
 
+def page_args(q):
+    """offset (0 or more) and limit (1 to PAGE_MAX) of a list request."""
+    return max(num(q, "offset", 0, int), 0), max(1, min(num(q, "limit", 30, int), PAGE_MAX))
+
+
 def arg(q, key, default=""):
     return (q.get(key, [default])[0] or default).strip()
 
@@ -186,12 +193,11 @@ def rows_for(ids):
 
 def get_picks(q):
     minimum, where, lang, genre = num(q, "min", 7.0), arg(q, "where", "any"), arg(q, "lang", "any"), arg(q, "genre")
-    offset, limit = num(q, "offset", 0, int), min(num(q, "limit", 30, int), 60)
+    offset, limit = page_args(q)
     token = arg(q, "snap")
     snap = snap_get("picks", token)
     if snap is None:
-        ranked = recommend.picks()
-        films = recommend.index()["films"]
+        ranked, films = recommend.picks_and_films()
         rows = rows_for([c for _, c, _, _, _ in ranked])
         snap = []
         for score, c, taste, seed, shared in ranked:
@@ -271,7 +277,7 @@ def get_explore(q):
         mine = services()
         conds.append("(" + (" OR ".join(["m.stream LIKE ?"] * len(mine)) or "0") + ")")
         params += [f'%"{s}"%' for s in mine]
-    offset, limit = num(q, "offset", 0, int), min(num(q, "limit", 30, int), 60)
+    offset, limit = page_args(q)
     token = arg(q, "snap")
     snap = snap_get("explore", token)
     if snap is None:
@@ -436,7 +442,8 @@ def get_status():
 
 def post_mark(body):
     film_id, lst, verdict = str(body.get("id", "")), body.get("list"), body.get("verdict")
-    if not ID_RE.match(film_id) or not isinstance(lst, str) or lst not in LISTS | {"none"} or verdict not in (None, 2, 1, -1):
+    if (not ID_RE.match(film_id) or not isinstance(lst, str) or lst not in LISTS | {"none"}
+            or isinstance(verdict, bool) or verdict not in (None, 2, 1, -1)):      # True == 1 in Python
         return 400, {"error": "need id, list (watchlist, seen, hidden or none) and verdict (2, 1, -1 or null)"}
     if not catalog.db().execute("SELECT 1 FROM movies WHERE id = ?", (film_id,)).fetchone():
         return 404, {"error": "not in the catalogue"}
@@ -465,13 +472,24 @@ def post_mark(body):
 
 
 def prefetch_recs(film_id):
-    """Fetch TMDb's list for a newly loved film now, so the next picks don't wait for it."""
+    """Fetch TMDb's list for a newly loved film now: the picks use stored lists only."""
     row = catalog.db().execute("SELECT tmdb FROM movies WHERE id = ?", (film_id,)).fetchone()
     if row and row["tmdb"]:
         try:
             catalog.tmdb_recs(row["tmdb"])
+            recommend.changed("marks")
         except Exception as err:
             log.warning("recs %s: %s", film_id, err)
+
+
+def recs_loop():
+    """Keep the loved films' TMDb lists fresh, so no request waits for Seerr."""
+    while True:
+        try:
+            recommend.refresh_recs()
+        except Exception as err:
+            log.warning("recs refresh: %s", err)
+        time.sleep(RECS_EVERY)
 
 
 def post_match(body):
@@ -672,6 +690,7 @@ def main():
     threading.Thread(target=catalog.library_loop, args=(lambda: recommend.changed("marks"),), daemon=True).start()
     if catalog.SEERR_API_KEY:
         threading.Thread(target=catalog.enrich_loop, args=(on_change,), daemon=True).start()
+        threading.Thread(target=recs_loop, daemon=True).start()
     threading.Thread(target=recommend.index, daemon=True).start()
     log.info("serving on :%d", PORT)
     ThreadingHTTPServer(("", PORT), Handler).serve_forever()

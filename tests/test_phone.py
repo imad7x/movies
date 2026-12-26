@@ -71,7 +71,7 @@ class PhoneTest(unittest.TestCase):
             conn.close()
             catalog._local.conn = None
         catalog.DB_PATH = os.path.join(_TMP, "phone.db")
-        catalog.tmdb_recs = lambda tmdb: []
+        catalog.tmdb_recs = lambda tmdb, cached=False: []
         catalog.init()
 
     @classmethod

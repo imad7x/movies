@@ -88,7 +88,7 @@ class RecommendTest(unittest.TestCase):
         shutil.rmtree(_TMP, ignore_errors=True)
 
     def setUp(self):
-        catalog.tmdb_recs = lambda tmdb: []
+        catalog.tmdb_recs = lambda tmdb, cached=False: []
         self.load(MARKS)
 
     def load(self, marks, films=FILMS):
@@ -208,18 +208,45 @@ class RecommendTest(unittest.TestCase):
 
     def test_tmdb_recommendation_adds_bonus(self):
         before = self.ranked()["tt03"][0]
-        catalog.tmdb_recs = lambda tmdb: ["tt03", "tt04"]   # tt04 is seen: must stay out
+        catalog.tmdb_recs = lambda tmdb, cached=False: ["tt03", "tt04"]  # tt04 is seen: must stay out
         self.load(MARKS)
         got = self.ranked()
         self.assertGreater(got["tt03"][0], before)
         self.assertNotIn("tt04", got)
 
-    def test_seerr_down_still_ranks(self):
-        def boom(tmdb):
-            raise OSError("Seerr unreachable")
-        catalog.tmdb_recs = boom
+    def test_picks_use_stored_lists_and_never_call_seerr(self):
+        catalog.tmdb_recs = self._saved[2]              # the real one; catalog.seerr raises
+        catalog.db().execute("DELETE FROM recs")
         self.load(MARKS)
-        self.assertEqual(recommend.picks()[0][1], "tt02")
+        before = self.ranked()["tt03"][0]               # nothing stored
+        catalog.db().execute("INSERT INTO recs(tmdb, ids, at) VALUES(1001, '[1003]', 0)")     # long outdated
+        self.load(MARKS)
+        self.assertGreater(self.ranked()["tt03"][0], before)
+
+    def test_refresh_recs_fetches_only_what_is_due(self):
+        catalog.tmdb_recs = self._saved[2]
+        catalog.db().execute("DELETE FROM recs")
+        self.load(MARKS)
+        before, asked = self.ranked()["tt03"][0], []
+
+        def seerr(path, **params):
+            asked.append(path)
+            return {"results": [{"id": 1003}], "totalPages": 1}
+        catalog.seerr = seerr
+        self.addCleanup(setattr, catalog, "seerr", _no_network)
+        self.assertEqual(recommend.refresh_recs(), 1)
+        self.assertEqual(recommend.refresh_recs(), 0)
+        self.assertEqual(asked, ["/movie/1001/recommendations"])
+        self.assertGreater(self.ranked()["tt03"][0], before)
+
+    def test_picks_come_with_the_films_they_were_made_from(self):
+        ranked, films = recommend.picks_and_films()
+        self.load({}, {"tt11": FILMS["tt11"]})          # the index is rebuilt without the seeds
+        self.assertNotIn("tt01", recommend.index()["films"])
+        self.assertTrue(ranked)
+        for _, c, _, seed, _ in ranked:
+            self.assertIn(c, films)
+            self.assertIn(seed, films)
 
     def test_picks_cached_until_marks_change(self):
         first = recommend.picks()

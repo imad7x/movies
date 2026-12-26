@@ -91,7 +91,7 @@ def keywords(raw):
 
 _lock = threading.Lock()
 _index = {"version": None, "built": 0}
-_picks = {"key": None, "ranked": []}
+_picks = {"key": None, "ranked": [], "films": {}}
 version = {"catalog": 0, "marks": 0}
 _urgent = threading.Event()     # rebuild the index on the next request, not after the 5-minute wait
 
@@ -149,7 +149,9 @@ def find_people(text, limit=6):
 
 
 def index():
-    """Keyword vectors and an inverted index, rebuilt when the catalogue changed (at most every 5 min)."""
+    """Keyword vectors and an inverted index, rebuilt when the catalogue changed (at most every 5 min).
+    A rebuild makes a new dict, so one already handed out stays whole."""
+    global _index
     with _lock:
         if _index["version"] == version["catalog"] or (_index["version"] is not None and not _urgent.is_set()
                                                        and time.time() - _index["built"] < 300):
@@ -177,8 +179,8 @@ def index():
         for f in films.values():
             for name in f["people"]:
                 postings.setdefault("@" + name, []).append((f["id"], 0.0))
-        _index.update(version=version["catalog"], built=time.time(), films=films, idf=idf, gidf=gidf,
-                      postings=postings)
+        _index = {"version": version["catalog"], "built": time.time(), "films": films, "idf": idf, "gidf": gidf,
+                  "postings": postings}
         return _index
 
 
@@ -228,12 +230,31 @@ def seeds():
     return out
 
 
+def refresh_recs():
+    """Fetch the missing and outdated TMDb lists of the loved films the picks use (a background job: Seerr may be
+    slow). Returns how many were fetched."""
+    films, fetched = index()["films"], 0
+    loved = [films[i] for i, _, is_loved in seeds() if is_loved and i in films]
+    for film in loved[-MAX_LOVED_RECS:]:
+        if film["tmdb"] and catalog.recs_due(film["tmdb"]):
+            catalog.tmdb_recs(film["tmdb"])
+            changed("marks")        # rank again with the new list
+            fetched += 1
+    return fetched
+
+
 def picks():
     """Every candidate ranked: [(score, id, taste, seed id, shared things)], cached until something changes."""
-    idx = index()
+    return picks_and_films()[0]
+
+
+def picks_and_films():
+    """The ranked picks and the films of the index they were made from. Never calls Seerr."""
+    global _picks
+    idx, cache = index(), _picks
     key = (idx["version"], version["marks"])
-    if _picks["key"] == key:
-        return _picks["ranked"]
+    if cache["key"] == key:
+        return cache["ranked"], cache["films"]
     films = idx["films"]
     marked = {r[0] for r in catalog.db().execute("SELECT id FROM marks")}
     sims = {}          # film -> list of (weighted, seed id)
@@ -254,13 +275,10 @@ def picks():
                 sims.setdefault(c, []).append((weight * s / top, seed_id))
     bonus = {}
     for seed in loved[-MAX_LOVED_RECS:]:
-        try:
-            for c in catalog.tmdb_recs(seed["tmdb"]):
-                if c not in marked and c in films:
-                    bonus[c] = min(0.12, bonus.get(c, 0.0) + 0.06)
-                    sims.setdefault(c, []).append((0.25, seed["id"]))
-        except Exception:
-            pass                # Seerr unreachable: rank without TMDb's lists
+        for c in catalog.tmdb_recs(seed["tmdb"], cached=True):     # refresh_recs keeps the stored lists fresh
+            if c not in marked and c in films:
+                bonus[c] = min(0.12, bonus.get(c, 0.0) + 0.06)
+                sims.setdefault(c, []).append((0.25, seed["id"]))
     ranked = []
     for c, lst in sims.items():
         lst.sort(reverse=True)
@@ -271,8 +289,8 @@ def picks():
         ranked.append((score, c, taste, lst[0][1]))
     ranked.sort(reverse=True)
     ranked = [(s, c, t, seed, shared(idx, films[seed], films[c])) for s, c, t, seed in ranked[:1500]]
-    _picks.update(key=key, ranked=ranked)
-    return ranked
+    _picks = {"key": key, "ranked": ranked, "films": films}
+    return ranked, films
 
 
 def like(film_id, limit=12, only=None):

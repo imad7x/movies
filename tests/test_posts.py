@@ -106,7 +106,7 @@ class PostMark(PostsBase):
         self.assertIsNone(self.mark(FILLED))
 
     def test_bad_verdict(self):
-        for bad in (0, 3, -2, "2", "loved", 1.5, [2]):
+        for bad in (0, 3, -2, "2", "loved", 1.5, [2], True, False):
             with self.subTest(verdict=bad):
                 self.assertEqual(server.post_mark({"id": FILLED, "list": "seen", "verdict": bad})[0], 400)
         self.assertIsNone(self.mark(FILLED))
@@ -167,6 +167,23 @@ class PostMark(PostsBase):
         self.assertEqual(tuple(self.mark(UNFILLED)), ("seen", 2, "me"))
         self.wait_calls(1)
         self.assertEqual(self.calls, [("prefetch", UNFILLED)])
+
+
+class PageArgs(PostsBase):
+    def test_offset_and_limit_are_clamped(self):
+        for offset, limit, want in (("-5", "-1", (0, 1)), ("0", "0", (0, 1)), ("7", "999", (7, 60)),
+                                    ("x", "y", (0, 30)), ("30", "60", (30, 60))):
+            with self.subTest(offset=offset, limit=limit):
+                self.assertEqual(server.page_args({"offset": [offset], "limit": [limit]}), want)
+        self.assertEqual(server.page_args({}), (0, 30))
+
+    def test_lists_page_from_the_start_with_a_negative_limit(self):
+        ids = [FILLED, UNFILLED, NO_TMDB]
+        for kind, get, entries in (("picks", server.get_picks, [(i, {}) for i in ids]),
+                                   ("explore", server.get_explore, ids)):
+            with self.subTest(kind=kind):
+                out = get({"snap": [server.snap_put(kind, entries)], "offset": ["-2"], "limit": ["-1"]})
+                self.assertEqual(([f["id"] for f in out["items"]], out["next"]), ([FILLED], 1))
 
 
 class PostSettings(PostsBase):

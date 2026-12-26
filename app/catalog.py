@@ -287,6 +287,27 @@ def _safe_fill(imdb):
         raise
 
 
+def enrich_round(pool, batch, on_change):
+    """Fill one batch, each film on its own. Returns the seconds to wait before the next batch."""
+    def one(imdb):
+        try:
+            return _safe_fill(imdb), None
+        except Exception as err:
+            return False, f"{imdb}: {err}"
+
+    results = list(pool.map(one, batch))
+    errors = [err for _, err in results if err]
+    if errors:
+        log.warning("fill failed for %d of %d films, first %s", len(errors), len(batch), errors[0])
+    if any(filled for filled, _ in results):
+        on_change()
+    if len(errors) == len(batch):           # Seerr down or TMDb unreachable: try again later
+        state["enrich"] = {"at": time.time(), "ok": False, "error": errors[0][:200]}
+        return 120
+    state["enrich"] = {"at": time.time(), "ok": True, "failed": len(errors)}
+    return 0
+
+
 def enrich_loop(on_change):
     pool = ThreadPoolExecutor(WORKERS)
     while True:
@@ -296,13 +317,13 @@ def enrich_loop(on_change):
             time.sleep(900)
             continue
         try:
-            list(pool.map(_safe_fill, batch))
-            state["enrich"] = {"at": time.time(), "ok": True}
-            on_change()
-        except Exception as err:            # Seerr down or TMDb unreachable: try again later
-            log.warning("fill failed: %s", err)
+            wait = enrich_round(pool, batch, on_change)
+        except Exception as err:            # the refresh itself failed
+            log.warning("fill round failed: %s", err)
             state["enrich"] = {"at": time.time(), "ok": False, "error": str(err)[:200]}
-            time.sleep(120)
+            wait = 120
+        if wait:
+            time.sleep(wait)
 
 
 # --- Library (Seerr) and plays (Jellyfin) ---------------------------------------
@@ -393,11 +414,18 @@ def imdb_loop(on_change):
 
 # --- TMDb recommendations for the films marked loved ----------------------------
 
-def tmdb_recs(tmdb):
-    """TMDb's 'recommended' list for a film as IMDb ids in the catalogue (TMDb ids cached RECS_DAYS)."""
-    row = db().execute("SELECT ids, at FROM recs WHERE tmdb=?", (tmdb,)).fetchone()
-    if row and row["at"] > time.time() - RECS_DAYS * 86400:
-        found = json.loads(row["ids"])
+def recs_due(tmdb):
+    """True when a film's list was never fetched or is older than RECS_DAYS."""
+    row = db().execute("SELECT at FROM recs WHERE tmdb=?", (tmdb,)).fetchone()
+    return not row or row["at"] <= time.time() - RECS_DAYS * 86400
+
+
+def tmdb_recs(tmdb, cached=False):
+    """TMDb's 'recommended' list for a film as IMDb ids in the catalogue (TMDb ids cached RECS_DAYS).
+    `cached`: only what is stored, however old, never a call to Seerr (for answers someone waits on)."""
+    if cached or not recs_due(tmdb):
+        row = db().execute("SELECT ids FROM recs WHERE tmdb=?", (tmdb,)).fetchone()
+        found = json.loads(row["ids"]) if row else []
     else:
         found = []
         for page in (1, 2):
